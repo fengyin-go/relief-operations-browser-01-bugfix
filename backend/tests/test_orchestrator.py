@@ -1,16 +1,196 @@
 """测试跨模块编排器：灾害联动、损失评估驱动恢复、预警影响避难场所、储量检查。"""
 from __future__ import annotations
 
+import threading
 import unittest
 
+from app.services import service_for
 from app.services.orchestrator import (
+    approve_material_alloc,
     check_material_stock,
     get_event_impact,
     on_damage_summarized,
     on_disaster_event_confirmed,
     on_warning_published,
+    sign_material_alloc,
 )
 from app.store import store
+
+
+class TestConfirmIdempotency(unittest.TestCase):
+    """确认响应幂等：浏览器回执丢失后按原事件重试，不重复派单。"""
+
+    def test_confirm_retry_uses_same_ticket_and_no_duplicates(self):
+        event_id = 3  # 长江流域洪峰过境，其他用例不涉及
+        first = on_disaster_event_confirmed(event_id)
+        self.assertEqual(first["triggered_deploys"], 1)
+        self.assertEqual(first["triggered_allocs"], 1)
+        ticket = first["受理号"]
+        self.assertTrue(ticket)
+
+        before_dep = len(store.rows("team_deploy"))
+        before_alc = len(store.rows("material_alloc"))
+
+        # 模拟回执丢失后的重试：只认原受理号，不再派单
+        second = on_disaster_event_confirmed(event_id)
+        self.assertEqual(second["triggered_deploys"], 0)
+        self.assertEqual(second["triggered_allocs"], 0)
+        self.assertEqual(second["受理号"], ticket)
+        self.assertTrue(second["重复受理"])
+        self.assertEqual(len(store.rows("team_deploy")), before_dep)
+        self.assertEqual(len(store.rows("material_alloc")), before_alc)
+
+        # 事件、队伍调度、物资调配三处的受理号和原事件编号对得上
+        event = store.find("disaster_event", event_id)
+        self.assertEqual(event["响应受理号"], ticket)
+        deploy = store.find("team_deploy", first["deploy_id"])
+        alloc = store.find("material_alloc", first["alloc_id"])
+        self.assertEqual(deploy["响应受理号"], ticket)
+        self.assertEqual(alloc["响应受理号"], ticket)
+        self.assertEqual(deploy["原事件编号"], event_id)
+        self.assertEqual(alloc["原事件编号"], event_id)
+        self.assertEqual(deploy["disaster_event_id"], alloc["disaster_event_id"])
+
+        # 按原事件编号能查到且各只有一张联动单
+        deploys = [r for r in store.rows("team_deploy") if r.get("响应受理号") == ticket]
+        allocs = [r for r in store.rows("material_alloc") if r.get("响应受理号") == ticket]
+        self.assertEqual(len(deploys), 1)
+        self.assertEqual(len(allocs), 1)
+
+
+def _make_station(stock: int) -> dict:
+    rows = store.rows("supply_station")
+    station = {
+        "id": max((int(r.get("id", 0)) for r in rows), default=0) + 1,
+        "status": "已启用", "pending": False, "abnormal": False,
+        "站点名称": f"测试储备站-{stock}-{len(rows)}",
+        "站点位置": "测试位置", "物资品类": "应急物资包",
+        "现存数量": stock, "锁定数量": 0,
+        "管理人员": "测试员", "启用日期": "2026-12-09", "站点状态": "已启用",
+    }
+    rows.append(station)
+    return station
+
+
+def _make_alloc(station: dict, qty: int, event_id: int) -> dict:
+    rows = store.rows("material_alloc")
+    alloc = {
+        "id": max((int(r.get("id", 0)) for r in rows), default=0) + 1,
+        "status": "待审批", "pending": True, "abnormal": False,
+        "disaster_event_id": event_id, "原事件编号": event_id,
+        "supply_station_id": station["id"],
+        "物资名称": "应急物资包", "调配数量": qty,
+        "锁定数量": 0, "已签收数量": 0, "待签收数量": qty,
+        "来源站点": station["站点名称"],
+        "目标地点": "测试地点", "调配时间": "2026-12-09",
+        "接收单位": "测试接收单位", "调配状态": "待审批",
+    }
+    rows.append(alloc)
+    return alloc
+
+
+class TestMaterialStockFlow(unittest.TestCase):
+    """物资调配实际签收：有限库存先锁定、签收真实扣减、欠数留在原单。"""
+
+    def test_approve_locks_limited_stock_then_sign_deducts(self):
+        station = _make_station(70)
+        alloc_a = _make_alloc(station, 50, 16)
+        alloc_b = _make_alloc(station, 50, 17)
+
+        # 两张单都未锁定库存；审批 A 锁 50，审批 B 只能锁剩余 20
+        res_a = approve_material_alloc(alloc_a["id"])
+        self.assertEqual(res_a["locked_now"], 50)
+        res_b = approve_material_alloc(alloc_b["id"])
+        self.assertEqual(res_b["locked_now"], 20)
+        self.assertEqual(station["锁定数量"], 70)
+        self.assertEqual(res_b["available_after"], 0)
+
+        # 重复审批不再多锁（先沿用已锁定的库存）
+        again = approve_material_alloc(alloc_a["id"])
+        self.assertEqual(again["locked_now"], 0)
+        self.assertEqual(station["锁定数量"], 70)
+
+        # 签收 A：实际领 50 箱，站点真实扣减
+        sign_a = sign_material_alloc(alloc_a["id"])
+        self.assertEqual(sign_a["signed"], 50)
+        self.assertEqual(sign_a["received_total"], 50)
+        self.assertEqual(sign_a["owed"], 0)
+        self.assertEqual(station["现存数量"], 20)
+
+        # 签收 B：实际领 20 箱，仍欠 30 箱留在原单
+        sign_b = sign_material_alloc(alloc_b["id"])
+        self.assertEqual(sign_b["signed"], 20)
+        self.assertEqual(sign_b["owed"], 30)
+        self.assertEqual(alloc_b["待签收数量"], 30)
+        self.assertEqual(station["现存数量"], 0)
+        self.assertGreaterEqual(station["现存数量"], 0)
+
+
+class TestConcurrentApproval(unittest.TestCase):
+    """并发审批同一站点：锁定总量不超过库存，签收后库存不为负。"""
+
+    def test_concurrent_approve_never_overlocks(self):
+        station = _make_station(70)
+        allocs = [_make_alloc(station, 50, 16) for _ in range(4)]
+        results: list[dict] = []
+        lock = threading.Lock()
+
+        def approve(alloc_id: int) -> None:
+            res = approve_material_alloc(alloc_id)
+            with lock:
+                results.append(res)
+
+        threads = [threading.Thread(target=approve, args=(a["id"],)) for a in allocs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        total_locked = sum(r["locked_now"] for r in results)
+        self.assertEqual(total_locked, 70)
+        self.assertEqual(station["锁定数量"], 70)
+        for a in allocs:
+            self.assertLessEqual(a["锁定数量"], 50)
+
+        # 全部签收：真实扣减与签收一致，库存不为负
+        received = 0
+        for a in allocs:
+            received += sign_material_alloc(a["id"])["signed"]
+        self.assertEqual(received, 70)
+        self.assertEqual(station["现存数量"], 0)
+        self.assertGreaterEqual(station["现存数量"], 0)
+
+
+class TestMaterialAllocServiceActions(unittest.TestCase):
+    """服务层动作：审批调配锁库存、确认签收真实扣减，台账字段一致。"""
+
+    def test_approve_and_sign_via_service(self):
+        station = _make_station(70)
+        service = service_for("material_alloc")
+        self.assertIsNotNone(service)
+
+        entry, missing = service.create_entry({
+            "物资名称": "应急物资包", "调配数量": "50",
+            "来源站点": station["站点名称"], "原事件编号": "16",
+        })
+        self.assertEqual(missing, [])
+        self.assertEqual(entry["调配数量"], 50)
+        self.assertEqual(entry["待签收数量"], 50)
+        self.assertEqual(entry["原事件编号"], 16)
+        self.assertEqual(entry["disaster_event_id"], 16)
+
+        entry, message = service.run_action(entry["id"], "审批调配")
+        self.assertEqual(entry["status"], "运输中")
+        self.assertEqual(entry["调配状态"], "运输中")
+        self.assertEqual(entry["锁定数量"], 50)
+        self.assertEqual(station["锁定数量"], 50)
+
+        entry, message = service.run_action(entry["id"], "确认签收")
+        self.assertEqual(entry["status"], "已签收")
+        self.assertEqual(entry["已签收数量"], 50)
+        self.assertEqual(entry["待签收数量"], 0)
+        self.assertEqual(station["现存数量"], 20)
+        self.assertEqual(station["锁定数量"], 0)
 
 
 class TestDisasterEventTrigger(unittest.TestCase):

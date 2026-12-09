@@ -5,9 +5,22 @@
 """
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from app.seed import SEED_ROWS
+
+# 库存锁定/扣减、确认响应派单等跨表写操作共用这一把可重入锁，
+# 保证 uvicorn 线程池下并发请求不会超用同站库存或重复派单。
+STORE_LOCK = threading.RLock()
+
+
+def to_int(value: Any, default: int = 0) -> int:
+    """宽松地把表单/种子数据里的数量解析成整数，解析失败给默认值。"""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
 
 
 class Store:

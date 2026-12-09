@@ -15,6 +15,19 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
 
+    def _status_mirror_field(self) -> str | None:
+        """列表里与 status 镜像的展示字段（如 事件状态/调度状态/调配状态）。"""
+        for field in self.LIST_FIELDS:
+            if field.endswith("状态"):
+                return field
+        return None
+
+    def _sync_status_mirror(self, entry: dict[str, Any]) -> None:
+        """状态流转回写到清单展示列，工作台刷新后能看到最新状态。"""
+        mirror = self._status_mirror_field()
+        if mirror:
+            entry[mirror] = entry.get("status")
+
     def list_entries(
         self,
         *,
@@ -56,6 +69,7 @@ class BaseModuleService:
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False
+        self._sync_status_mirror(entry)
         rows.append(entry)
         return entry, []
 
@@ -69,6 +83,7 @@ class BaseModuleService:
         entry["status"] = target
         entry["pending"] = target != self.STATUS_ORDER[-1]
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
+        self._sync_status_mirror(entry)
         return entry, f"{self.ENTITY}已{action}"
 
     def domain_snapshot(self) -> dict[str, Any]:

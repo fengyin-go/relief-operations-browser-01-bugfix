@@ -73,9 +73,13 @@
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
-        <label v-for="field in meta.fields" :key="field" class="create-field">
+        <label v-for="field in createFields" :key="field" class="create-field">
           <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" required />
+          <input
+            v-model="createValues[field]"
+            :data-testid="`create-${field}`"
+            :required="isRequiredField(field)"
+          />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
@@ -111,7 +115,16 @@ const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
 const filters = ref<Record<string, string>>({})
-const filterFields = meta.fields.slice(0, 3)
+// 受理号、锁定/签收数量由后端在动作流转中维护，登记时不手工填写
+const SYSTEM_FIELDS = new Set(['响应受理号', '锁定数量', '已签收数量', '待签收数量'])
+const createFields = meta.fields.filter((field) => !SYSTEM_FIELDS.has(field))
+// 各模块必填字段约定为字段表前三项，与后端 REQUIRED_FIELDS 一致
+const isRequiredField = (field: string) => meta.fields.indexOf(field) < 3
+// 筛选栏除前三项外，带原事件编号的模块可以按原事件编号核对联动记录
+const filterFields = [
+  ...meta.fields.slice(0, 3),
+  ...meta.fields.filter((field) => field === '原事件编号'),
+]
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
@@ -145,7 +158,7 @@ async function exportRows() {
 }
 
 function openCreate() {
-  createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
+  createValues.value = Object.fromEntries(createFields.map((field) => [field, '']))
   errorMessage.value = ''
   showCreate.value = true
 }
